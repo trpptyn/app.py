@@ -1,0 +1,207 @@
+import streamlit as st
+import pandas as pd
+import random
+import time
+
+# --- การตั้งค่าเริ่มต้นและการเก็บสถานะข้อมูล ---
+# Streamlit ใช้ st.session_state ในการเก็บข้อมูลให้คงอยู่ระหว่างการคลิก
+if 'df_inventory' not in st.session_state:
+    inventory = {
+        'Menu_ID': ['M01', 'M02', 'M03'],
+        'Name': ['ไอติมคุกกี้', 'น้ำเตยแก้ว', 'น้ำเปล่า'],
+        'Price': [50.00, 150.00, 60.00],
+        'Stock': [50, 30, 100]  # จำนวนเริ่มต้นของสต็อก
+    }
+    st.session_state.df_inventory = pd.DataFrame(inventory).set_index('Menu_ID')
+    st.session_state.last_order_id = 1000
+    st.session_state.sale_logs = []
+
+def get_next_ref_no():
+    """สร้างเลขที่อ้างอิงที่ไม่ซ้ำกันสำหรับธุรกรรม"""
+    st.session_state.last_order_id += 1
+    return f"TX{st.session_state.last_order_id:04d}"
+
+# --- ฟังก์ชันหลักในการจำลองการขายและการตัดสต็อก ---
+def process_order(menu_id, qty, payment_type):
+    """กระบวนการขาย ณ จุดขาย"""
+    df_inv = st.session_state.df_inventory
+    
+    if menu_id not in df_inv.index:
+        st.error(f"❌ Menu ID {menu_id} ไม่พบในรายการ")
+        return
+
+    item_price = df_inv.loc[menu_id, 'Price']
+    item_name = df_inv.loc[menu_id, 'Name']
+    
+    # 1. เช็คและตัดสต็อก
+    if df_inv.loc[menu_id, 'Stock'] < qty:
+        st.warning(f"❌ สต็อกไม่พอสำหรับ {item_name} เหลือแค่ {df_inv.loc[menu_id, 'Stock']} ชิ้น")
+        return
+    
+    # ตัดสต็อก
+    df_inv.loc[menu_id, 'Stock'] -= qty
+    total_amount = item_price * qty
+    
+    # 2. สร้างรายการบันทึก (Log)
+    if payment_type == 'โอนเงิน/QR':
+        ref_no = get_next_ref_no()
+        st.session_state.sale_logs.append({
+            'Sale_ID': f'Order-{st.session_state.last_order_id}',
+            'Amount_POS': total_amount,
+            'Ref_No': ref_no,
+            'Timestamp': time.strftime("%H:%M:%S"),
+            'Status': 'PENDING'
+        })
+        st.success(f"✅ บันทึกรายการ: {item_name} x {qty} ยอด {total_amount:.2f} บาท")
+        st.info(f"QR Code ถูกสร้าง: ยอด {total_amount:.2f} | Ref. No.: **{ref_no}**")
+    else:
+        st.success(f"✅ บันทึกรายการ: {item_name} x {qty} ยอด {total_amount:.2f} บาท (เงินสด)")
+
+# --- ฟังก์ชันจำลองการเงินเข้าบัญชี (Bank Feed) ---
+def simulate_bank_feed():
+    """จำลองการดึงรายการเดินบัญชีจากธนาคาร (Bank Connect)"""
+    bank_records = []
+    
+    # ประมวลผลรายการที่รอ (Pending)
+    for log in st.session_state.sale_logs:
+        if log['Status'] == 'PENDING':
+            if random.random() < 0.8: # 80% โอนสำเร็จ
+                log['Status'] = 'CLEARED'
+                amount_in = log['Amount_POS']
+                if random.random() < 0.1: # 10% โอนผิด (สมมติเกิน 5 บาท)
+                     amount_in += 5.00
+                     
+                bank_records.append({
+                    'Bank_Time': time.strftime("%H:%M:%S", time.localtime(time.time() + random.randint(1, 30))),
+                    'Amount_IN': amount_in,
+                    'Ref_No': log['Ref_No'],
+                    'Source': random.choice(['Kasikorn', 'SCB', 'Krungthai'])
+                })
+    
+    # เพิ่มรายการโอนผิดบัญชี (Extra Bank)
+    if random.random() < 0.3:
+        bank_records.append({
+            'Bank_Time': time.strftime("%H:%M:%S", time.localtime(time.time() + 60)),
+            'Amount_IN': 250.00,
+            'Ref_No': f'TX{random.randint(1000, 9999)}X',
+            'Source': 'โอนผิด'
+        })
+        
+    return pd.DataFrame(bank_records)
+
+# --- ฟังก์ชันการกระทบยอด (Reconciliation Logic) ---
+def reconcile_transactions(df_pos_log, df_bank_statement):
+    """กระทบยอดโดยใช้ Ref_No เป็นกุญแจหลัก"""
+    if df_pos_log.empty:
+        st.warning("ยังไม่มีรายการขายที่ต้องกระทบยอด")
+        return pd.DataFrame()
+        
+    df_reconciled = pd.merge(
+        df_pos_log,
+        df_bank_statement,
+        on='Ref_No',
+        how='outer',
+        suffixes=('_POS', '_BANK')
+    )
+    
+    # ตรวจสอบสถานะการกระทบยอด
+    df_reconciled['Recon_Status'] = 'UNMATCHED'
+    
+    # 1. MATCHED OK
+    df_reconciled.loc[
+        (df_reconciled['Amount_POS'] == df_reconciled['Amount_IN']) & 
+        (df_reconciled['Ref_No'].notna()) & (df_reconciled['Amount_POS'].notna()),
+        'Recon_Status'
+    ] = '✅ MATCHED_OK'
+    
+    # 2. AMOUNT MISMATCH
+    df_reconciled.loc[
+        (df_reconciled['Amount_POS'] != df_reconciled['Amount_IN']) & 
+        (df_reconciled['Ref_No'].notna()) &
+        (df_reconciled['Amount_POS'].notna()) & 
+        (df_reconciled['Amount_IN'].notna()),
+        'Recon_Status'
+    ] = '⚠️ AMOUNT_MISMATCH (ยอดไม่ตรง)'
+    
+    # 3. EXTRA BANK
+    df_reconciled.loc[
+        (df_reconciled['Sale_ID'].isna()) & (df_reconciled['Amount_IN'].notna()),
+        'Recon_Status'
+    ] = '🚨 EXTRA_BANK (เงินเกิน)'
+
+    # 4. MISSING BANK
+    df_reconciled.loc[
+        (df_reconciled['Amount_IN'].isna()) & (df_reconciled['Sale_ID'].notna()),
+        'Recon_Status'
+    ] = '❌ MISSING_BANK (รอเงินเข้า/ยกเลิก)'
+    
+    return df_reconciled.sort_values(by='Recon_Status', ascending=False)
+
+
+# ====================================================
+# การแสดงผลใน Streamlit (หน้าเว็บไซต์)
+# ====================================================
+st.set_page_config(layout="wide")
+st.title("ระบบจัดการบูธเกษตรแฟร์ (BMS) V1.0")
+st.markdown("---")
+
+col1, col2, col3 = st.columns(3)
+
+# --- 1. หน้าบ้าน (Front-end/POS Simulation) ---
+with col1:
+    st.header("1. หน้าบ้าน: ระบบ POS (ตัดสต็อก)")
+    st.markdown("---")
+    
+    with st.form("pos_form"):
+        st.subheader("รับออเดอร์ใหม่")
+        menu_choice = st.selectbox(
+            "เลือกเมนูสินค้า:",
+            st.session_state.df_inventory.index.tolist(),
+            format_func=lambda x: f"{st.session_state.df_inventory.loc[x, 'Name']} ({st.session_state.df_inventory.loc[x, 'Price']:.2f} บาท)"
+        )
+        qty_input = st.number_input("จำนวน", min_value=1, value=1)
+        payment_choice = st.radio("ประเภทชำระเงิน:", ['โอนเงิน/QR', 'เงินสด'])
+        
+        submitted = st.form_submit_button("บันทึกการขาย / สร้าง QR")
+        if submitted:
+            process_order(menu_choice, qty_input, payment_choice)
+
+# --- 2. หลังบ้าน (Inventory & Stock) ---
+with col2:
+    st.header("2. หลังบ้าน: การจัดการสต็อก")
+    st.markdown("---")
+    st.subheader("รายการสินค้าคงเหลือ")
+    # แสดงตารางสต็อก [attachment_0](attachment)
+    st.dataframe(st.session_state.df_inventory[['Name', 'Stock', 'Price']])
+    
+    st.subheader("Log รายการโอนเงิน (POS Log)")
+    # แสดงรายการที่ถูกบันทึกเพื่อรอการกระทบยอด
+    if st.session_state.sale_logs:
+        df_log = pd.DataFrame(st.session_state.sale_logs)
+        st.dataframe(df_log[['Sale_ID', 'Amount_POS', 'Ref_No', 'Status']])
+    else:
+        st.info("ยังไม่มีรายการโอนเงินที่บันทึก")
+
+# --- 3. หลังบ้าน (Reconciliation & Report) ---
+with col3:
+    st.header("3. หลังบ้าน: กระทบยอดเงินโอน")
+    st.markdown("---")
+    
+    if st.button("🔄 ดึง Statement & กระทบยอด (Bank Connect)"):
+        # 1. จำลองการดึง Statement
+        df_bank_statement = simulate_bank_feed()
+        # 2. กระทบยอด
+        df_pos_log = pd.DataFrame(st.session_state.sale_logs)
+        df_final_report = reconcile_transactions(df_pos_log, df_bank_statement)
+        
+        st.session_state.reconciliation_report = df_final_report
+        st.success("✅ กระทบยอดเสร็จสมบูรณ์!")
+    
+    if 'reconciliation_report' in st.session_state:
+        st.subheader("รายงานสรุปยอดเงินโอน")
+        st.markdown("**เน้นตรวจสอบรายการที่ไม่ใช่ MATCHED\_OK**")
+        
+        # แสดงผลลัพธ์การกระทบยอด [attachment_1](attachment)
+        st.dataframe(st.session_state.reconciliation_report[[
+            'Recon_Status', 'Sale_ID', 'Amount_POS', 'Amount_IN', 'Ref_No', 'Source'
+        ]])
